@@ -1,0 +1,395 @@
+---
+title: "Beyond the Counts: Reported Incidents, Poverty and Place in Kalihi and Waianae"
+author: "Aichen Rayphand"
+format:
+  html:
+    embed-resources: true
+---
+
+### Final Project RQ:
+
+Between Kalihi area (town) and Waianae, what offense type was reported the most, and how did the number of reported crime incidents per 1,000 residents differ from June 1, 2026 to November 30, 2026? What's the roots?
+
+## Load Libraries
+
+```{r}
+
+library(tidyverse)
+library(lubridate)
+library(sf)
+library(tigris)
+library(tidycensus)
+library(tidygeocoder)
+library(leaflet)
+library(mapview)
+library (here)
+```
+
+## Load Data
+
+```{r}
+#Load in data
+##  The data is the Honolulu Police Department's (HPD) Crime Incidents* file from the City and County of Honolulu Open Data portal (data.honolulu.gov). It lists incidents based on calls for service, with an offense type, a date and time, and a block address. The file has no coordinates, so block addresses are geocoded below. The file begins at the very end of May 2026, so May is dropped as an incomplete month.
+
+
+Oahu_crime <- read_csv(here("data/HPD_Crime_Incidents_20261202.csv"))
+```
+
+## Check Columns
+
+```{r}
+names(Oahu_crime)
+```
+
+```{r}
+library(dplyr)
+library(lubridate)
+
+Oahu_crime <- Oahu_crime %>%
+  mutate(date_time = parse_date_time(Date, "Y b d I:M:S p"))
+
+range(Oahu_crime$date_time, na.rm = TRUE)
+```
+
+```{r}
+#Check
+
+sum(is.na(Oahu_crime$date_time))
+```
+
+## Incidents Per Month
+
+```{r}
+#Incidents per month
+
+Oahu_crime %>%
+  count(month = floor_date(date_time, "month"))
+```
+
+```{r}
+
+options(tigris_use_cache = TRUE)
+
+pink   <- "#E0457B"
+purple <- "#6A1B9A"
+area_colors <- c(Kalihi = pink, Waianae = purple)
+```
+
+```{r}
+## Turning block addresses into points. Block addresses such as "1200 BLOCK ALA MOANA BLVD" are cleaned and geocoded with the free Census geocoder. Only the distinct addresses are sent, and the results are saved to `data/geocoded_addresses.csv`, so the slow step runs once. Run this chunk by hand in RStudio the first time, then render.
+
+geo_file <- "data/geocoded_addresses.csv"
+
+# 1) Geocode all distinct addresses as Honolulu (skipped if the file already exists)
+if (!file.exists(geo_file)) {
+  geo_new <- Oahu_crime %>%
+    distinct(BlockAddress) %>%
+    mutate(street = str_replace(BlockAddress, "\\s+BLOCK\\s+", " "),
+           city = "Honolulu", state = "HI") %>%
+    geocode(street = street, city = city, state = state, method = "census")
+  
+  write_csv(geo_new %>% select(BlockAddress, lat, long), geo_file)
+}
+
+geo <- read_csv(geo_file, show_col_types = FALSE)
+
+# 2) Retry the unmatched addresses under the Waianae-area towns
+for (cty in c("Waianae", "Nanakuli", "Makaha", "Maili")) {
+  todo <- geo %>% filter(is.na(lat)) %>% pull(BlockAddress)
+  if (length(todo) == 0) break
+  
+  tmp <- tibble(BlockAddress = todo) %>%
+    mutate(street = str_replace(BlockAddress, "\\s+BLOCK\\s+", " "),
+           city = cty, state = "HI") %>%
+    geocode(street = street, city = city, state = state, method = "census") %>%
+    filter(!is.na(lat)) %>%
+    select(BlockAddress, lat, long)
+  
+  geo <- geo %>% rows_update(tmp, by = "BlockAddress")
+}
+
+write_csv(geo, geo_file)
+
+# 3) Match rate (report this in your Limitations)
+round(mean(!is.na(geo$lat)) * 100, 1)
+
+crime_sf <- Oahu_crime %>%
+  left_join(geo, by = "BlockAddress") %>%
+  filter(!is.na(lat)) %>%
+  st_as_sf(coords = c("long", "lat"), crs = 4326)
+```
+
+## Limitations
+
+- The data records incidents based on calls for service, not all crime that happened, so differences may reflect how often people call as well as how much crime occurs. HPD also notes that locations come from the initial call and may not be where the crime happened.
+
+- Block addresses were geocoded, and only some matched (see the match rate above), so some incidents are missing from the maps and rates.
+
+- Kalihi is not an official Census area. It was built from the census tracts listed above.
+
+- The file covers June to November 2026 only, so the results don't show seasonal or year-to-year patterns.
+
+  - Population comes from survey estimates that have margins of error.
+
+```{r}
+# Defining Kalihi and Waianae
+## Waianae is the Census county subdivision. Kalihi is not an official Census area, so it is built from census tracts. Zoom to Kalihi on the map below, click each tract that belongs to Kalihi, and copy its GEOID into `kalihi_geoids`.
+### NOTE: There were no available spatial point or geoJSON to get coordinates, so we had to get them from geocoded addresses. 
+
+#| message: false
+hnl_tracts <- tracts("HI", "Honolulu", cb = TRUE, year = 2022) %>%
+  st_transform(4326)
+
+waianae <- county_subdivisions("HI", "Honolulu", cb = TRUE, year = 2022) %>%
+  filter(NAME == "Waianae") %>%
+  st_transform(4326)
+
+# # Map of all Honolulu tracts, used to check the Kalihi tracts
+mapview(hnl_tracts, label = hnl_tracts$GEOID, alpha.regions = 0.2)
+```
+
+```{r}
+# Fill in the GEOIDs of the Kalihi tracts you chose, in quotes, e.g. c("15003...", "15003...")
+kalihi_geoids <- c("15003006000", "15003006100", "15003006202",
+                   "15003006203", "15003006301", "15003006302",
+                   "15003006401", "15003006402", "15003006500")
+
+stopifnot("Add the Kalihi tract GEOIDs above" = length(kalihi_geoids) > 0)
+
+kalihi <- hnl_tracts %>%
+  filter(GEOID %in% kalihi_geoids) %>%
+  st_union() %>%
+  st_sf() %>%
+  mutate(area = "Kalihi")
+
+areas <- bind_rows(
+  kalihi,
+  waianae %>% mutate(area = "Waianae") %>% select(area)
+)
+```
+
+```{r}
+## Population
+### Rates need a population for each area. The population comes from the American Community Survey (2020-2024 five-year estimates).
+
+
+#| message: false
+pop_tracts <- get_acs(geography = "tract", state = "HI", county = "Honolulu",
+                      variables = c(pop = "B01001_001"),
+                      year = 2024, survey = "acs5")
+
+pop_ccd <- get_acs(geography = "county subdivision", state = "HI",
+                   county = "Honolulu",
+                   variables = c(pop = "B01001_001"),
+                   year = 2024, survey = "acs5")
+
+pops <- tibble(
+  area = c("Kalihi", "Waianae"),
+  pop  = c(
+    pop_tracts %>% filter(GEOID %in% kalihi_geoids) %>% summarise(x = sum(estimate)) %>% pull(x),
+    pop_ccd %>% filter(str_detect(NAME, "Waianae")) %>% pull(estimate)
+  )
+)
+pops
+```
+
+```{r}
+## Placing each incident in an area
+incidents <- st_join(Oahu_crime_sf, areas, join = st_within) %>%
+  filter(!is.na(area))
+
+incidents %>% st_drop_geometry() %>% count(area)
+```
+
+```{r}
+## Results
+
+### Most reported offense types
+
+
+```
+
+## Map colored by most common crime (from type column)
+
+```{r}
+# Most common offense type in each tract
+tract_top <- st_join(crime_sf, hnl_tracts %>% select(GEOID), join = st_within) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  count(GEOID, Type) %>%
+  group_by(GEOID) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(top_type = Type, top_n = n)
+
+# Keep the 5 most common "top types" and group the rest as Other
+keep <- tract_top %>% count(top_type, sort = TRUE) %>% slice_head(n = 5) %>% pull(top_type)
+
+type_map <- study_tracts %>%
+  left_join(tract_top, by = "GEOID") %>%
+  mutate(top_type = case_when(is.na(top_type) ~ "No incidents",
+                              top_type %in% keep ~ top_type,
+                              TRUE ~ "Other"))
+
+type_levels <- c(keep, "Other", "No incidents")
+type_cols   <- c("#E0457B", "#8E44C4", "#F2845C", "#4F7CE0", "#2FA39A",
+                 "#7A7","
+                 #2FA39A")[seq_along(type_levels)]
+type_map$top_type <- factor(type_map$top_type, levels = type_levels)
+
+pal_type <- colorFactor(type_cols, domain = type_levels)
+
+leaflet(type_map) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(fillColor = ~pal_type(top_type), fillOpacity = 0.85,
+              color = "white", weight = 1,
+              label = ~paste0("Tract ", GEOID, ": ", top_type,
+                              ifelse(is.na(top_n), "", paste0(" (", top_n, " reports)")))) %>%
+  addLegend(pal = pal_type, values = ~top_type, title = "Most common offense") %>%
+  fitBounds(-158.35, 21.25, -157.75, 21.60)
+
+# Table version (also good for your write-up)
+type_map %>% st_drop_geometry() %>% select(GEOID, top_type, top_n) %>% arrange(top_type)
+```
+
+```{r}
+### Incidents per 1,000 residents
+
+rates <- incidents %>%
+  st_drop_geometry() %>%
+  count(area, name = "incidents") %>%
+  left_join(pops, by = "area") %>%
+  mutate(per_1000 = round(incidents / pop * 1000, 1))
+
+rates
+
+ggplot(rates, aes(x = area, y = per_1000, fill = area)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  scale_fill_manual(values = area_colors) +
+  labs(title = "Reported Incidents per 1,000 Residents",
+       subtitle = "June to November 2026",
+       x = NULL, y = "Incidents per 1,000 residents") +
+  theme_minimal()
+```
+
+## 
+
+```{r}
+### Month by month
+
+monthly <- incidents %>%
+  st_drop_geometry() %>%
+  mutate(month = floor_date(date_time, "month")) %>%
+  count(area, month) %>%
+  left_join(pops, by = "area") %>%
+  mutate(per_1000 = n / pop * 1000)
+
+ggplot(monthly, aes(x = month, y = per_1000, color = area)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(values = area_colors) +
+  labs(title = "Monthly Reported Incidents per 1,000 Residents",
+       x = NULL, y = "Incidents per 1,000 residents", color = NULL) +
+  theme_minimal()
+```
+
+## Total crimes per census tract for all months
+
+```{r}
+# Count every geocoded incident in each census tract
+tract_counts <- st_join(Oahu_crime_sf, hnl_tracts %>% select(GEOID), join = st_within) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(GEOID)) %>%
+  count(GEOID, name = "incidents")
+
+# Study tracts: the Kalihi tracts plus tracts whose center falls in Waianae
+centers  <- st_centroid(hnl_tracts)
+wai_ids  <- hnl_tracts$GEOID[lengths(st_within(centers, waianae)) > 0]
+
+study_tracts <- hnl_tracts %>%
+  filter(GEOID %in% c(kalihi_geoids, wai_ids)) %>%
+  left_join(tract_counts, by = "GEOID") %>%
+  mutate(incidents = replace_na(incidents, 0))
+
+pal_tract <- colorNumeric(c("#FCE4EC", "#E0457B", "#6A1B9A"),
+                          domain = study_tracts$incidents)
+
+leaflet(study_tracts) %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(fillColor = ~pal_tract(incidents), fillOpacity = 0.85,
+              color = "white", weight = 1,
+              label = ~paste0("Tract ", GEOID, ": ", incidents, " incidents")) %>%
+  addLegend(pal = pal_tract, values = ~incidents,
+            title = "Reported incidents<br>Jun - Nov (2026)
+            ") %>%
+  fitBounds(-158.35, 21.25, -157.75, 21.60)
+```
+
+```{r}
+### Map of incidents
+## Missing Waianae (fixed)
+
+
+inc_map <- incidents %>% mutate(area = factor(area, levels = names(area_colors)))
+pal <- colorFactor(unname(area_colors), inc_map$area)
+
+leaflet() %>%
+  addProviderTiles("CartoDB.Positron") %>%
+  addPolygons(data = areas, fill = FALSE, color = "black", weight = 2) %>%
+  addCircleMarkers(data = inc_map, radius = 2, stroke = FALSE,
+                   fillOpacity = 0.5, color = ~pal(area),
+                   popup = ~paste0(Type, "<br>", BlockAddress)) %>%
+  addLegend(pal = pal, values = inc_map$area, title = "Area")
+```
+
+## Poverty/Income rate vs. Reported Incidents
+
+```{r}
+# Poverty rate by tract
+pov <- get_acs(geography = "tract", state = "HI", county = "Honolulu",
+               variables = c(pov_below = "B17001_002", pov_total = "B17001_001"),
+               year = 2024, survey = "acs5", output = "wide") %>%
+  transmute(GEOID, poverty_rate = pov_belowE / pov_totalE * 100)
+
+pov_df <- study_tracts %>%
+  st_drop_geometry() %>%
+  left_join(pov, by = "GEOID") %>%
+  mutate(area = if_else(GEOID %in% kalihi_geoids, "Kalihi", "Waianae")) %>%
+  filter(!is.na(poverty_rate))
+
+r <- round(cor(pov_df$poverty_rate, pov_df$incidents), 2)
+
+ggplot(pov_df, aes(x = poverty_rate, y = incidents)) +
+  geom_smooth(method = "lm", se = FALSE, color = "#6B6B6B", linewidth = 1) +
+  geom_point(aes(color = area), size = 3.5, alpha = 0.85) +
+  scale_color_manual(values = area_colors) +
+  labs(title = "Reported crime vs poverty rate",
+       subtitle = paste0("June to November 2026  |  correlation r = ", r),
+       x = "Percent of residents in poverty",
+       y = "Reported incidents-
+       
+       
+       tract",
+       color = NULL) +
+  theme_minimal()
+```
+
+Note: Weak Correlation: Expected a relationship
+
+## Sources
+
+- Honolulu Police Department, *HPD Crime Incidents*, City and County of Honolulu Open Data, <https://data.honolulu.gov/Public-Safety/HPD-Crime-Incidents/vg88-5rn5>
+
+- U.S. Census Bureau, American Community Survey 2020-2024 5-year estimates, via `tidycensus`
+
+- U.S. Census Bureau TIGER/Line boundaries, via `tigris`
+
+## Improvements + Next steps:
+
+- Add more Variables: Explore the educational Aspect + median Income
+
+- Use a longer time span: First goal was 2019-2026 (Explore why crime rates data is decreasing but why citizens feel even more in danger- what are the common causes?)
+
+- Statistical Test: Test whether the difference is meaningful.
+
+- **Look at access to police stations.** Drive-time isochrones from the nearest HPD stations could add context for why reporting differs.
