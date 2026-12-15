@@ -1,0 +1,221 @@
+---
+title: "Isochrones"
+format:
+  html:
+    embed-resources: true
+---
+
+An **isochrone** is a line or polygon on a map that connects all points reachable from a specific starting location within a set amount of time
+
+[Inspiration from Kyle Walker](https://walker-data.com/posts/accessibility-surface/)
+
+### Libraries
+
+```{r}
+library(mapboxapi)
+library(leaflet)
+library(mapview)
+```
+
+### Create Isochrone
+
+```{r}
+isos <- mb_isochrone(
+  location = "One Bowerman Dr, Beaverton, OR 97005",
+  profile = "driving",
+  time = 1:45
+)
+```
+
+```{r}
+mapview(isos, zcol = "time")
+```
+
+```{r}
+library(sf)
+library(fasterize)
+
+isos_proj <- st_transform(isos, 32618)
+
+template <- raster(isos_proj, resolution = 100)
+
+iso_surface <- fasterize(isos_proj, template, field = "time", fun = "min")
+
+iso_surface
+pal <- colorNumeric("plasma", isos$time, na.color = "transparent")
+
+nike_map <- leaflet() %>%
+  addMapboxTiles(style_id = "light-v9",
+                 username = "mapbox",
+                 scaling_factor = "0.5x") %>%
+  addRasterImage(iso_surface, colors = pal, opacity = 0.5) %>%
+  addLegend(values = isos$time, pal = pal,
+            title = "Drive-time from<br>Nike HQ")
+
+nike_map
+```
+
+```{r}
+nike_icon <- makeIcon(
+  iconUrl = "https://nike.com/favicon.ico",
+  iconWidth = 25,
+  iconHeight = 25
+)
+
+nike_hq <- mb_geocode("One Bowerman Dr, Beaverton, OR 97005")
+
+nike_map %>%
+  addMarkers(lng = nike_hq[1], lat = nike_hq[2], icon = nike_icon)
+```
+
+### Your turn - Recreate for Chaminade
+
+### Lets go further
+
+Question: Can we make an accessibility surfaces map for trauma centers, ER's, hospitals, fire stations etc. Maybe combine all of them into one shiny app. Let's strategise and design...
+
+Police department/ Police Station
+
+```{r}
+library(mapboxapi)
+library(sf)
+library(dplyr)
+library(leaflet)
+
+#mb_access_token("pk.YOUR_TOKEN", install = TRUE)   # run once, already ran in console
+
+# 1. Chaminade is the starting point
+chaminade <- mb_geocode("3140 Waialae Ave, Honolulu, HI 96816", output = "sf")
+
+# 2. Police stations (keep O‘ahu only)- points towards the nearest ones though
+police <- st_read("data/Police_Stations.geojson", quiet = TRUE) %>%
+  st_transform(4326)
+
+oahu_box <- st_bbox(c(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.73), crs = 4326) %>%
+  st_as_sfc()
+police <- police[lengths(st_intersects(police, oahu_box)) > 0, ]
+
+# 3. Drive time (minutes) from Chaminade to every station
+police$drive_min <- as.numeric(
+  mb_matrix(origins = chaminade, destinations = police, profile = "driving")
+)
+
+# 4. Keep the 3 closest by drive time
+closest <- police %>%
+  arrange(drive_min) %>%
+  slice_head(n = 3)
+
+closest %>% st_drop_geometry() %>% select(drive_min, everything())
+
+# 5. Driving route from Chaminade to each of the closest stations
+
+dest_xy <- st_coordinates(closest)
+routes <- lapply(seq_len(nrow(closest)), function(i) {
+  r <- mb_directions(origin = st_coordinates(chaminade)[1, ],
+                     destination = dest_xy[i, ],
+                     profile = "driving")
+  r$rank <- i
+  r
+}) %>%
+  bind_rows()
+
+# 6. Map
+route_cols <- c("darkred", "purple", "hotpink")   # 1st = darkest
+
+leaflet() %>%
+  addProviderTiles(providers$CartoDB.Positron) %>%
+  addPolylines(data = routes, color = route_cols[routes$rank], weight = 5, opacity = 0.9,
+               label = ~paste0("#", rank, ": ", round(duration, 1), " min, ",
+                               round(distance, 1), " km")) %>%
+  addCircleMarkers(data = police, radius = 4, color = "grey40", fillOpacity = 0.6,
+                   weight = 1) %>%
+  addCircleMarkers(data = closest, radius = 8, color = "black", weight = 2,
+                   fillColor = route_cols, fillOpacity = 1,
+                   label = ~paste0("#", seq_len(nrow(closest)), ": ",
+                                   round(drive_min, 1), " min drive")) %>%
+  addMarkers(data = chaminade, label = "Chaminade University of Honolulu") %>%
+  addLegend(colors = route_cols, labels = paste("Closest to Chaminade", 1:3),
+            title = "Police stations<br>by drive time")
+```
+
+Note: Something I realized about the map, the one that look furthest away are actually closer in driving distance, maybe Waikiki is closer in walking distance. It kind of tricked me, I just realized.
+
+```{r}
+#Shiny App
+#| eval: false
+# Shiny app: run this chunk in RStudio (green ▶ button) to launch it
+
+library(shiny)
+
+ui <- fluidPage(
+  titlePanel("Nearest Police Stations"),
+  sidebarLayout(
+    sidebarPanel(
+      textInput("address", "Starting address",
+                value = "3140 Waialae Ave, Honolulu, HI 96816"),
+      sliderInput("n", "Number of closest stations", min = 1, max = 3, value = 3),
+      actionButton("go", "Find stations"),
+      hr(),
+      tableOutput("table")
+    ),
+    mainPanel(leafletOutput("map", height = "600px"))
+  )
+)
+
+server <- function(input, output, session) {
+  
+  results <- eventReactive(input$go, {
+    start <- mb_geocode(input$address, output = "sf")
+    
+    police$drive_min <- as.numeric(
+      mb_matrix(origins = start, destinations = police, profile = "driving")
+    )
+    
+    closest <- police %>%
+      arrange(drive_min) %>%
+      slice_head(n = input$n)
+    
+    dest_xy <- st_coordinates(closest)
+    routes <- lapply(seq_len(nrow(closest)), function(i) {
+      r <- mb_directions(origin = st_coordinates(start)[1, ],
+                         destination = dest_xy[i, ],
+                         profile = "driving")
+      r$rank <- i
+      r
+    }) %>%
+      bind_rows()
+    
+    list(start = start, closest = closest, routes = routes)
+  }, ignoreNULL = FALSE)
+  
+  output$map <- renderLeaflet({
+    res <- results()
+    n <- nrow(res$closest)
+    route_cols <- c("darkred", "purple", "hotpink")[seq_len(n)]
+    
+    leaflet() %>%
+      addProviderTiles(providers$CartoDB.Positron) %>%
+      addPolylines(data = res$routes, color = route_cols[res$routes$rank],
+                   weight = 5, opacity = 0.9,
+                   label = ~paste0("#", rank, ": ", round(duration, 1), " min, ",
+                                   round(distance, 1), " km")) %>%
+      addCircleMarkers(data = police, radius = 4, color = "grey40",
+                       fillOpacity = 0.6, weight = 1) %>%
+      addCircleMarkers(data = res$closest, radius = 8, color = "black", weight = 2,
+                       fillColor = route_cols, fillOpacity = 1,
+                       label = ~paste0("#", seq_len(n), ": ",
+                                       round(drive_min, 1), " min drive")) %>%
+      addMarkers(data = res$start, label = input$address) %>%
+      addLegend(colors = route_cols, labels = paste("Closest to Chaminade", seq_len(n)),
+                title = "Police stations<br>by drive time")
+  })
+  
+  output$table <- renderTable({
+    results()$closest %>%
+      st_drop_geometry() %>%
+      transmute(Rank = row_number(), `Drive (min)` = round(drive_min, 1))
+  })
+}
+
+shinyApp(ui, server)
+```
