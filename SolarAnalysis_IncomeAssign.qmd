@@ -1,0 +1,324 @@
+---
+title: "Census Tract level- Oahu's Median Income & Rooftop Solar"
+author: "Aichen Rayphand"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Setup
+
+```{r}
+library(sf)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(tidycensus)
+library(leaflet)
+
+options(tigris_use_cache = TRUE)
+
+#Run once with your own key (free: https://api.census.gov/data/key_signup.html)
+census_api_key("647b4cc65bd2d37209a0fe0048cc4efe8ed8032a",install = TRUE, overwrite = TRUE)
+
+# Projected CRS for O‘ahu so areas are in meters: WGS 84 / UTM zone 4N
+crs_utm <- 32604
+
+dir.create("figures", showWarnings = FALSE)
+```
+
+```{r}
+#| label: load-solar
+#| label: load-solar
+solar_raw <- st_read("data/oahu_solar_dedup_simple.geojson", quiet = TRUE)
+
+nrow(solar_raw)                          # should be thousands, not 0
+glimpse(st_drop_geometry(solar_raw))
+st_crs(solar_raw)$input
+table(st_geometry_type(solar_raw))
+
+solar <- solar_raw |>
+  st_make_valid() |>
+  st_transform(crs_utm)
+
+solar <- solar[!st_is_empty(solar), ]
+```
+
+```{r}
+#| label: solar-summary
+solar |>
+  st_drop_geometry() |>
+  summarise(
+    n_polygons   = n(),
+    total_km2    = sum(area_m2) / 1e6,
+    min_m2       = min(area_m2),
+    q25_m2       = quantile(area_m2, 0.25),
+    median_m2    = median(area_m2),
+    mean_m2      = mean(area_m2),
+    q75_m2       = quantile(area_m2, 0.75),
+    q95_m2       = quantile(area_m2, 0.95),
+    q99_m2       = quantile(area_m2, 0.99),
+    max_m2       = max(area_m2)
+  )
+
+# Share of total area held by the largest 1% of polygons
+big_cut <- quantile(solar$area_m2, 0.99)
+sum(solar$area_m2[solar$area_m2 >= big_cut]) / sum(solar$area_m2)
+```
+
+```{r}
+p_hist <- ggplot(solar, aes(area_m2)) +
+  geom_histogram(bins = 60, fill = "hotpink", color = "black") +
+  scale_x_log10(labels = comma) +
+  labs(x = "Polygon area (m², log scale)", y = "Count",
+       title = "Size distribution of predicted solar polygons") +
+  theme_minimal()
+p_hist
+ggsave("figures/solar_size_hist.png", p_hist, width = 7, height = 4, dpi = 300)
+```
+
+```{r}
+#| label: leaflet-check
+set.seed(422)
+solar_view <- bind_rows(
+  slice_max(solar, area_m2, n = 2000),
+  slice_sample(solar, n = min(3000, nrow(solar)))
+) |>
+  distinct() |>
+  st_transform(4326)
+
+leaflet(solar_view) |>
+  addProviderTiles(providers$Esri.WorldImagery) |>
+  addPolygons(color = "lavender", weight = 1, fillOpacity = 0.25,
+              popup = ~paste0(round(area_m2), " m²"))
+```
+
+```{r}
+#| label: clusters
+buffer_m <- 3   # try 2–5 m and check sensitivity
+
+clusters <- solar |>
+  st_buffer(buffer_m) |>
+  st_union() |>
+  st_cast("POLYGON") |>
+  st_sf() |>
+  mutate(cluster_id = row_number())
+
+hit <- st_intersects(st_point_on_surface(solar), clusters)
+solar$cluster_id <- vapply(hit, function(i) if (length(i)) i[1] else NA_integer_, integer(1))
+
+cluster_stats <- solar |>
+  st_drop_geometry() |>
+  group_by(cluster_id) |>
+  summarise(n_polys = n(), cluster_area_m2 = sum(area_m2), .groups = "drop")
+
+solar <- left_join(solar, cluster_stats, by = "cluster_id")
+
+# How fragmented are the big installations?
+cluster_stats |>
+  arrange(desc(cluster_area_m2)) |>
+  slice_head(n = 20)
+
+cluster_stats |>
+  mutate(size_class = cut(cluster_area_m2,
+                          breaks = c(0, 100, 300, 1000, 10000, Inf),
+                          labels = c("<100", "100–300", "300–1k", "1k–10k", ">10k"))) |>
+  count(size_class, wt = NULL) |>
+  mutate(pct = n / sum(n))
+```
+
+```{r}
+#| label: cluster-plot
+p_clu <- ggplot(cluster_stats, aes(cluster_area_m2, n_polys)) +
+  geom_point(alpha = 0.3) +
+  scale_x_log10(labels = comma) +
+  scale_y_log10() +
+  labs(x = "Cluster area (m², log)", y = "Polygons per cluster (log)",
+       title = "Large installations are often split into many polygons") +
+  theme_minimal()
+p_clu
+ggsave("figures/cluster_fragmentation.png", p_clu, width = 7, height = 4, dpi = 300)
+```
+
+```{r}
+#| label: filter-res
+max_res_m2 <- 300
+
+solar_res <- filter(solar, cluster_area_m2 < max_res_m2)
+
+c(all_km2 = sum(solar$area_m2) / 1e6,
+  residential_km2 = sum(solar_res$area_m2) / 1e6,
+  pct_area_kept = sum(solar_res$area_m2) / sum(solar$area_m2),
+  pct_polys_kept = nrow(solar_res) / nrow(solar))
+```
+
+```{r}
+#| label: acs
+acs_year <- 2023   # use the latest 5-year ACS available
+
+tracts <- get_acs(
+  geography = "tract",
+  state     = "HI",
+  county    = "Honolulu",
+  variables = c(med_income = "B19013_001",
+                housing_units = "B25001_001",
+                population = "B01003_001"),
+  year      = acs_year,
+  survey    = "acs5",
+  geometry  = TRUE,     # cartographic boundary file (clipped to shoreline)
+  output    = "wide"
+) |>
+  st_transform(crs_utm)
+
+# Honolulu County includes the Northwestern Hawaiian Islands: keep only O‘ahu
+oahu_box <- st_bbox(c(xmin = -158.35, ymin = 21.2, xmax = -157.6, ymax = 21.75),
+                    crs = 4326) |>
+  st_as_sfc() |>
+  st_transform(crs_utm)
+
+tracts <- tracts[lengths(st_intersects(tracts, oahu_box)) > 0, ]
+tracts$land_m2 <- as.numeric(st_area(tracts))
+
+nrow(tracts)
+sum(is.na(tracts$med_incomeE))   # tracts with suppressed/missing income
+```
+
+```{r}
+#| label: map-income
+p_inc <- ggplot(tracts) +
+  geom_sf(aes(fill = med_incomeE), color = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(labels = dollar, na.value = "grey85",
+                       name = "Median household\nincome") +
+  labs(title = paste0("Median household income by census tract, O‘ahu (ACS ", acs_year, " 5-yr)")) +
+  theme_void()
+p_inc
+ggsave("figures/map_median_income.png", p_inc, width = 8, height = 6, dpi = 300)
+```
+
+```{r}
+#| label: tract-solar
+sum_solar_by_tract <- function(polys, tracts) {
+  st_intersection(select(polys, cluster_id), select(tracts, GEOID)) |>
+    mutate(piece_m2 = as.numeric(st_area(geometry))) |>
+    st_drop_geometry() |>
+    group_by(GEOID) |>
+    summarise(solar_m2 = sum(piece_m2), n_polys = n(), .groups = "drop")
+}
+
+solar_all_tract <- sum_solar_by_tract(solar, tracts) |>
+  rename(solar_all_m2 = solar_m2, n_all = n_polys)
+solar_res_tract <- sum_solar_by_tract(solar_res, tracts)
+
+dat <- tracts |>
+  left_join(solar_all_tract, by = "GEOID") |>
+  left_join(solar_res_tract, by = "GEOID") |>
+  mutate(
+    across(c(solar_all_m2, n_all, solar_m2, n_polys), ~ replace_na(.x, 0)),
+    # Normalizations
+    solar_m2_per_hu   = solar_m2 / housing_unitsE,
+    solar_pct_land    = 100 * solar_m2 / land_m2,
+    solar_m2_per_cap  = solar_m2 / populationE
+  )
+```
+
+```{r}
+#| label: map-solar
+p_sol <- ggplot(dat) +
+  geom_sf(aes(fill = solar_m2), color = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "inferno", labels = comma,
+                       name = "Residential-scale\nsolar (m²)") +
+  labs(title = "Residential-scale solar area by census tract, O‘ahu") +
+  theme_void()
+p_sol
+ggsave("figures/map_solar_area.png", p_sol, width = 8, height = 6, dpi = 300)
+
+p_sol_hu <- ggplot(dat) +
+  geom_sf(aes(fill = solar_m2_per_hu), color = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(option = "inferno", na.value = "grey85",
+                       name = "Solar m² per\nhousing unit") +
+  labs(title = "Residential-scale solar per housing unit, O‘ahu") +
+  theme_void()
+p_sol_hu
+ggsave("figures/map_solar_per_hu.png", p_sol_hu, width = 8, height = 6, dpi = 300)
+```
+
+```{r}
+#| label: analysis-sample
+analysis <- dat |>
+  filter(!is.na(med_incomeE), housing_unitsE > 0)
+
+nrow(dat); nrow(analysis)
+
+st_write(analysis, "oahu_tract_solar_income.geojson", delete_dsn = TRUE, quiet = TRUE)
+```
+
+```{r}
+#| label: scatter
+scatter <- function(df, yvar, ylab, file) {
+  p <- ggplot(df, aes(med_incomeE, .data[[yvar]])) +
+    geom_point(alpha = 0.6, color = "purple") +
+    geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.6) +
+    scale_x_continuous(labels = dollar) +
+    scale_y_continuous(labels = comma) +
+    labs(x = "Median household income", y = ylab) +
+    theme_minimal()
+  ggsave(file, p, width = 7, height = 5, dpi = 300)
+  p
+}
+
+scatter(analysis, "solar_m2", "Residential-scale solar area (m²)",
+        "figures/scatter_solar_area.png")
+scatter(analysis, "solar_m2_per_hu", "Solar m² per housing unit",
+        "figures/scatter_solar_per_hu.png")
+scatter(analysis, "solar_all_m2", "All solar area incl. commercial (m²)",
+        "figures/scatter_solar_all.png")
+```
+
+```{r}
+#| label: correlations
+cor_row <- function(df, yvar, label) {
+  p <- cor.test(df$med_incomeE, df[[yvar]], method = "pearson")
+  s <- cor.test(df$med_incomeE, df[[yvar]], method = "spearman", exact = FALSE)
+  tibble(measure = label, n = sum(complete.cases(df$med_incomeE, df[[yvar]])),
+         pearson_r = unname(p$estimate), pearson_p = p$p.value,
+         spearman_rho = unname(s$estimate), spearman_p = s$p.value)
+}
+
+a <- st_drop_geometry(analysis)
+
+results <- bind_rows(
+  cor_row(a, "solar_m2",         "Residential solar area (m²)"),
+  cor_row(a, "solar_m2_per_hu",  "Residential solar per housing unit"),
+  cor_row(a, "solar_pct_land",   "Residential solar % of tract area"),
+  cor_row(a, "solar_all_m2",     "All solar area incl. commercial (m²)")
+)
+results |> mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+```{r}
+#| label: sensitivity
+sens <- lapply(c(150, 300, 1000, 5000), function(th) {
+  t_sum <- sum_solar_by_tract(filter(solar, cluster_area_m2 < th), tracts)
+  df <- st_drop_geometry(analysis) |>
+    select(GEOID, med_incomeE, housing_unitsE) |>
+    left_join(t_sum, by = "GEOID") |>
+    mutate(solar_m2 = replace_na(solar_m2, 0),
+           solar_m2_per_hu = solar_m2 / housing_unitsE)
+  cor_row(df, "solar_m2_per_hu", paste0("Per housing unit, threshold < ", th, " m²"))
+})
+bind_rows(sens) |> mutate(across(where(is.numeric), ~ signif(.x, 3)))
+```
+
+# Write up
+
+My Methods were that I loaded SAM3 solar predictions for O‘ahu (88,595 polygons after cleaning) in R, with sf package, and corrected some broken polygons. I converted to UTM Zone 4N to measure area in square meters. I then checked some of these polygons with satellite images. Some of the predictions showed very large areas, so I buffered the predictions by 3 meters to merge touching ones, to see if solar farms was represented by one polygon. I classified any cluster of solar farm areas 300 square meters or more as commercial, and removed them. I tried other cutoffs such as 150, 1000 and 5000 square meters. For income, I used tidycensus to obtain the 2019-2023 ACS 5 year average median household income, population and housing units for each census tract on Oahu. I then divided the solar prediction polygons by census tract to find the total solar prediction area, as well as area per housing unit in each tract, as well as percent area in each tract. After dropping 14 tracts with no income data, I used 314 tracts, and made scatter plots.
+
+Results-\> Total area of solar predictions was 6.44 sq km, with a median size of predictions 34.9 sq m, comparable to some residential systems. 88% of prediction clusters were less than 100 sq m. Larger solar fields didn’t appear as one prediction, rather multiple predictions. The largest prediction cluster was 104,900 sq m and made up of 120 separate predictions. Removing predictions 300 sq m or more left 94% of predictions but accounted for only 52% of the solar prediction area. Thus, relatively few predictions make up much of the predicted solar area for Oahu. There was a positive correlation for residential solar predicted area, total prediction per household and prediction area of tract with median tract income (r = 0.58, p \< 0.001; r = 0.47, p \< 0.001; and r = 0.28, p \< 0.001, respectively). Including predictions of commercial solar reduced the correlation to r = 0.18, p = 0.002. Similar results were found in other cutoff tests, the correlation for small predicted areas was r = 0.59 (cutoff 150 sq m), but was non-significant at 5,000 sq m cutoff (r = 0.03, p = 0.64).
+
+To conclude O’ahus median income is correlated to the presence of solar, but only residential solar. High-income areas have more rooftop solar, even with more homes in low income areas. Commercial solar farms most likely are located on large, open pieces of land that are not necessarily high-income areas. This relationship doesnt really mean higher income causes solar installations. It is also possible that high income areas have more home owners, and single-family houses, which are easier to install solar on. There are other limitations to think about- model errors, ACS margin of error, similar tracts can make statistical significance appear more strong than it actually is, etc. Further analyses on home ownership and housing type in relation to solar, as well as spatial autocorrelation can help explore this further.
